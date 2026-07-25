@@ -6,8 +6,8 @@ require "rails_helper"
 RSpec.describe "Access-token revocation", type: :request do
   let(:user) { create(:user, :confirmed) }
 
-  # The test env uses :null_store (writes are dropped), so the denylist can't work there.
-  # Swap in a real memory store for these examples only.
+  # Swap in a dedicated memory store per example so denylist writes are isolated (the shared
+  # test cache is cleared globally between examples, but a private store keeps these focused).
   around do |example|
     original = Rails.cache
     Rails.cache = ActiveSupport::Cache::MemoryStore.new
@@ -73,6 +73,17 @@ RSpec.describe "Access-token revocation", type: :request do
       expect(response).to have_http_status(:unauthorized)
     end
 
+    it "revokes a token minted in the SAME clock-second as the cutoff (inclusive boundary — N1)" do
+      # Freeze the clock so the token's iat and the revocation cutoff land on the same second.
+      # With an exclusive comparison (iat < cutoff) this token would slip through.
+      travel_to Time.current.change(usec: 0) do
+        token = JwtService.encode_access(user) # iat == this second
+        JwtService.revoke_all_for!(user.id)    # cutoff == this same second
+        expect { JwtService.decode(token) }
+          .to raise_error(JwtService::InvalidToken, /revoked/)
+      end
+    end
+
     it "still accepts a token issued AFTER a logout-everywhere cutoff" do
       old_token = travel_to(10.seconds.ago) { access_token_for(user) }
 
@@ -81,7 +92,10 @@ RSpec.describe "Access-token revocation", type: :request do
                 headers: { "Authorization" => "Bearer #{old_token}" }
       expect(response).to have_http_status(:ok)
 
-      fresh_token = access_token_for(user)
+      # Mint the fresh token strictly AFTER the cutoff second. The boundary is inclusive
+      # (iat == cutoff is revoked — see the N1 example), so a genuinely-later login must
+      # advance past that second, exactly as it would in real elapsed time.
+      fresh_token = travel_to(1.second.from_now) { access_token_for(user) }
       get "/api/v1/auth/me", headers: { "Authorization" => "Bearer #{fresh_token}" }
       expect(response).to have_http_status(:ok)
     end

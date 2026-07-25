@@ -134,6 +134,19 @@ class UserQuery < ApplicationQuery
 end
 ```
 
+**Making search index-backed at scale.** `?q=` and `:partial` filters compile to `ILIKE
+'%term%'`, which a btree index can't serve. A dormant migration ships ready to fix this with
+`pg_trgm` GIN indexes — it is **disabled by default** (trigram indexes slow writes and only
+pay off on a large table). When the `users` table grows large, enable it:
+
+```bash
+ENABLE_TRIGRAM_SEARCH_INDEX=true bin/rails db:migrate
+```
+
+This is a no-op until the flag is set (see
+`db/migrate/*_add_trigram_search_indexes_to_users.rb`). For larger needs, move search to a
+dedicated engine.
+
 ## Authentication
 
 Register → log in → receive an **access token** (JWT, 15 min) and a **refresh token**

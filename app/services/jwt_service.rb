@@ -34,7 +34,9 @@ class JwtService
     return false unless DENYLIST_ENABLED.call
     return true if Rails.cache.read("jwt:denylist:#{payload['jti']}")
     cutoff = Rails.cache.read("jwt:cutoff:#{payload['sub']}")
-    cutoff.present? && payload["iat"].to_i < cutoff.to_i
+    # Inclusive (<=): a token minted in the SAME clock-second as revoke_all_for! must also be
+    # revoked, otherwise a token issued milliseconds before logout-everywhere survives.
+    cutoff.present? && payload["iat"].to_i <= cutoff.to_i
   end
 
   def self.secret
