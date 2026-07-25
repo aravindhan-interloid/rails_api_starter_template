@@ -15,10 +15,15 @@ RSpec.describe User do
       expect(dup.errors[:email]).to be_present
     end
 
-    it "rejects passwords shorter than 8 characters" do
-      user = build(:user, password: "short")
+    it "rejects passwords shorter than the configured minimum" do
+      user = build(:user, password: "a" * (User::MIN_PASSWORD_LENGTH - 1))
       expect(user).not_to be_valid
       expect(user.errors[:password]).to be_present
+    end
+
+    it "accepts a password at exactly the minimum length" do
+      user = build(:user, password: "a" * User::MIN_PASSWORD_LENGTH)
+      expect(user).to be_valid
     end
   end
 

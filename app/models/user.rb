@@ -5,6 +5,10 @@ class User < ApplicationRecord
   MAX_FAILED_ATTEMPTS = 5
   LOCK_DURATION = 15.minutes
 
+  # NIST SP 800-63B favours length over composition rules (mixed case/symbols push users
+  # toward predictable patterns), so the policy is length-only and configurable. Default 12.
+  MIN_PASSWORD_LENGTH = ENV.fetch("MIN_PASSWORD_LENGTH", 12).to_i
+
   has_many :user_roles, dependent: :destroy
   has_many :roles, through: :user_roles
   has_many :permissions, -> { distinct }, through: :roles
@@ -21,7 +25,7 @@ class User < ApplicationRecord
 
   validates :email, presence: true, uniqueness: { case_sensitive: false },
                     format: { with: URI::MailTo::EMAIL_REGEXP }
-  validates :password, length: { minimum: 8 }, if: -> { password.present? }
+  validates :password, length: { minimum: MIN_PASSWORD_LENGTH }, if: -> { password.present? }
 
   # Validated BEFORE commit (active_storage_validations) so a bad upload never leaves
   # an orphaned blob behind.
