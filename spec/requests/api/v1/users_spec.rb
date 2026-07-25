@@ -250,4 +250,47 @@ RSpec.describe "Users API", type: :request do
       expect(response).to have_http_status(:ok)
     end
   end
+
+  # Admin-vs-member contrast kept in one block so the authorization difference is explicit.
+  describe "cross-user administration (end-to-end)" do
+    let(:target) { create(:user, first_name: "Original") }
+
+    describe "PATCH /api/v1/users/:id" do
+      it "lets an admin update another user, persisting the change" do
+        admin = create(:user, :admin)
+
+        patch "/api/v1/users/#{target.id}",
+              params: { first_name: "AdminEdited" }.to_json,
+              headers: { "Authorization" => auth_header_for(admin), "Content-Type" => "application/json" }
+
+        expect(response).to have_http_status(:ok)
+        expect(json_body["data"]["first_name"]).to eq("AdminEdited")   # envelope reflects it
+        expect(target.reload.first_name).to eq("AdminEdited")          # DB actually changed
+      end
+
+      it "forbids a member from updating another user (contrast)" do
+        member = create(:user, :member)
+
+        patch "/api/v1/users/#{target.id}",
+              params: { first_name: "MemberEdited" }.to_json,
+              headers: { "Authorization" => auth_header_for(member), "Content-Type" => "application/json" }
+
+        expect(response).to have_http_status(:forbidden)
+        expect(json_body["error_code"]).to eq("forbidden")
+        expect(target.reload.first_name).to eq("Original")             # unchanged
+      end
+    end
+
+    describe "DELETE /api/v1/users/:id" do
+      it "lets an admin soft-delete another user (discarded, not destroyed)" do
+        admin = create(:user, :admin)
+
+        delete "/api/v1/users/#{target.id}", headers: { "Authorization" => auth_header_for(admin) }
+
+        expect(response).to have_http_status(:ok)
+        expect(User.kept.exists?(target.id)).to be(false)   # excluded from .kept
+        expect(User.exists?(target.id)).to be(true)          # row still present (soft delete)
+      end
+    end
+  end
 end

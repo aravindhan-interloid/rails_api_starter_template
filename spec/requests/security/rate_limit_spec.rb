@@ -1,37 +1,59 @@
 require "rails_helper"
 
+# The limiter is now live in test (config.cache_store = :memory_store) and Rails.cache is
+# cleared before every example (rails_helper), so counters don't leak between examples.
 RSpec.describe "Rate limiting", type: :request do
-  # PENDING — cannot be exercised in the test env with this Rails version.
-  #
-  # ActionController's `rate_limit to:, within:, store: cache_store` evaluates the
-  # `store:` default (`cache_store` -> config.cache_store == :null_store in test) at
-  # CLASS-LOAD time, and the generated `before_action` lambda CLOSES OVER that store
-  # instance. Reassigning `Rails.cache` at runtime (the swap suggested in the section
-  # spec) therefore never reaches the rate limiter — it keeps calling
-  # NullStore#increment, which returns nil, so the limit is never tripped.
-  #
-  # Verified empirically: 15 rapid auth logins all returned 401, never 429.
-  #
-  # The rate-limit behavior itself is proven live in development against Solid Cache
-  # (see Section 5/9 notes). To unit-test it here we'd need the store to be a real
-  # cache at load time (e.g. a dedicated `store:` constant on the controller, or a
-  # memory cache_store for the whole test env) — a change out of scope for 13B.
-  it "returns 429 rate_limited after exceeding the auth limit" do
-    skip "rate_limit binds the null_store at load; a runtime Rails.cache swap can't reach it"
+  describe "global scope (applies to every BaseController endpoint)" do
+    it "returns 429 rate_limited once the per-IP global limit is exceeded" do
+      # `rate_limit to:` is resolved at class-load time from this same ENV default, so we
+      # read it the same way rather than stubbing (a runtime stub can't reach the already
+      # captured value). /api/v1/status is public and carries only the global scope.
+      limit = ENV.fetch("RATE_LIMIT_REQUESTS", 300).to_i
 
-    around do |example|
-      original = Rails.cache
-      Rails.cache = ActiveSupport::Cache::MemoryStore.new
-      example.run
-      Rails.cache = original
+      statuses = Array.new(limit + 1) do
+        get "/api/v1/status"
+        response.status
+      end
+
+      expect(statuses.count(200)).to eq(limit)
+      expect(statuses.last).to eq(429)
+      expect(json_body["error_code"]).to eq("rate_limited")
     end
+  end
 
-    statuses = []
-    15.times do
+  describe "auth scope (stricter, 10/min — separate from global)" do
+    it "lets 10 failed logins through as invalid_credentials, then 429s the 11th" do
+      10.times do
+        post_json "/api/v1/auth/login", params: { email: "ghost@example.com", password: "x" }
+        expect(json_body["error_code"]).to eq("invalid_credentials")
+      end
+
       post_json "/api/v1/auth/login", params: { email: "ghost@example.com", password: "x" }
-      statuses << response.status
+
+      expect(response).to have_http_status(:too_many_requests)
+      expect(json_body["error_code"]).to eq("rate_limited")
     end
-    expect(statuses).to include(429)
-    expect(json_body["error_code"]).to eq("rate_limited")
+  end
+
+  describe "account scope (5/min)" do
+    it "lets 5 forgot_password calls through, then 429s the 6th" do
+      5.times do
+        post_json "/api/v1/account/forgot_password", params: { email: "nobody@example.com" }
+        expect(response).to have_http_status(:ok)
+      end
+
+      post_json "/api/v1/account/forgot_password", params: { email: "nobody@example.com" }
+
+      expect(response).to have_http_status(:too_many_requests)
+      expect(json_body["error_code"]).to eq("rate_limited")
+    end
+  end
+
+  it "resets counters between examples — a fresh example is not immediately throttled" do
+    # If the auth counter leaked from the example above, this lone login would 429.
+    post_json "/api/v1/auth/login", params: { email: "ghost@example.com", password: "x" }
+
+    expect(response).to have_http_status(:unauthorized)
+    expect(json_body["error_code"]).to eq("invalid_credentials")
   end
 end
