@@ -42,13 +42,18 @@ bin/rails credentials:edit --environment production
 | `DATABASE_URL` | `postgres://user:pass@host:5432/dbname` |
 | `SERVICE_NAME` | Log/APM service identifier (`rails_starter_template`) |
 | `APP_HOST` | Public host used to build absolute URLs in emails |
-| `ALLOWED_HOSTS` | Comma-separated Host allowlist (DNS-rebinding protection) |
+| `ALLOWED_HOSTS` | Comma-separated Host allowlist (DNS-rebinding protection). **The app refuses to boot in production if this is unset** — unless `ALLOW_ALL_HOSTS=true`. |
 | `CORS_ORIGINS` | Comma-separated allowed CORS origins |
 | `SOLID_QUEUE_IN_PUMA` | `true` to run background jobs inside Puma |
 | `ACTIVE_STORAGE_SERVICE` | Storage backend (`amazon` for S3) |
 
 **Optional:**
 
+`ALLOW_ALL_HOSTS` (set `true` only when a load balancer / API gateway already validates
+the Host header — it disables Rails' host authorization and logs a warning at boot),
+`JWT_DENYLIST_ENABLED` (set `true` to make logout / password-reset revoke still-valid
+access tokens via a `Rails.cache` denylist, at the cost of one cache read per authenticated
+request; default `false` keeps access tokens stateless),
 `NEW_RELIC_LICENSE_KEY`, `SMTP_ADDRESS`, `SMTP_PORT`, `HEALTH_CHECK_TOKEN`,
 `REQUIRE_EMAIL_CONFIRMATION`, `DEFAULT_USER_ROLE`, `FORCE_SSL`, `RUN_DB_PREPARE`,
 `RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WITHIN_SECONDS`, `SHUTDOWN_SENTINEL_PATH`.
@@ -86,7 +91,29 @@ internal probes (load balancers hitting the pod IP) work without a 301.
 
 ---
 
-## e) Graceful shutdown budget
+## e) Required proxy / load-balancer configuration
+
+- **Request body size limit — REQUIRED.** Rails does not limit request body size; without
+  a cap at the proxy, a large upload can exhaust memory. Set it above the largest legitimate
+  upload: avatar uploads are validated at 5MB, so **10MB** is a safe cap.
+
+  | Proxy | Setting |
+  |-------|---------|
+  | nginx | `client_max_body_size 10m;` |
+  | HAProxy | `tune.h2.max-frame-size` / `reqisize` rules |
+  | AWS ALB | No direct body-size limit — enforce at the app tier or via WAF |
+  | Cloudflare | Plan-dependent upload limit (100MB on Free) |
+
+- Note that returning `413` at the proxy means the app never sees the request, so those
+  rejections will **not** appear in application logs — only in proxy logs.
+
+  > The app caps parameter **nesting** (`param_depth_limit = 32`) but nothing caps request
+  > **body** size — Rails has no built-in limit, so a large `POST` is absorbed before the
+  > app sees it. This must be enforced at the proxy.
+
+---
+
+## f) Graceful shutdown budget
 
 The timing values must satisfy:
 
@@ -123,10 +150,11 @@ write the sentinel.
 
 ---
 
-## f) Notes
+## g) Notes
 
 - **Seeds:** `db:seed` creates roles/permissions in **all** environments, but demo users only in development. **Run `db:seed` on first deploy** so the `DEFAULT_USER_ROLE` (`member`) exists — without it, registration succeeds but the new user gets **no role** and is denied on their own resources.
 - **Dev-only surfaces:** `/jobs` (Mission Control) and `/api-docs` (Swagger UI) are development-only and are **not installed in the production image** (their gems are in the `:development` bundle group, excluded by `BUNDLE_WITHOUT="development"`).
 - **SMTP:** Gmail SMTP is unsuitable for production (~500/day cap, SPF/DKIM alignment issues). Point `SMTP_ADDRESS`/`SMTP_PORT` at a transactional provider (SES / Postmark / Resend) and set `MAILER_FROM` to an address on a domain you control.
 - **Background jobs:** run in-Puma by default (`SOLID_QUEUE_IN_PUMA=true`). For higher volume, unset it and run `bin/jobs` as a separate process/container.
 - **Puma phased restarts:** do **not** use them while Solid Queue runs in-Puma — the worker fork does not survive a phased restart cleanly (rails/solid_queue#563). Use a rolling deploy (new containers) instead.
+- **Account lockout is a self-service DoS vector** (see README → Gotchas): five failed attempts lock an account for 15 minutes, so anyone who knows an email can lock it. The lock does not extend while active and auth endpoints are throttled per-IP at 10/min; if abuse becomes real, move brute-force control to the edge (IP reputation / CAPTCHA) rather than lengthening the lock.

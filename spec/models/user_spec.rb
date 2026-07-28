@@ -15,10 +15,15 @@ RSpec.describe User do
       expect(dup.errors[:email]).to be_present
     end
 
-    it "rejects passwords shorter than 8 characters" do
-      user = build(:user, password: "short")
+    it "rejects passwords shorter than the configured minimum" do
+      user = build(:user, password: "a" * (User::MIN_PASSWORD_LENGTH - 1))
       expect(user).not_to be_valid
       expect(user.errors[:password]).to be_present
+    end
+
+    it "accepts a password at exactly the minimum length" do
+      user = build(:user, password: "a" * User::MIN_PASSWORD_LENGTH)
+      expect(user).to be_valid
     end
   end
 
@@ -93,6 +98,27 @@ RSpec.describe User do
       expect(user.locked_at).to be_nil
       expect(user).not_to be_locked
     end
+
+    it "does not extend an active lock on repeated failures (no indefinite lock)" do
+      user = create(:user, :locked)
+      locked_at = user.locked_at
+      travel_to(5.minutes.from_now) do
+        user.register_failed_attempt!
+        user.register_failed_attempt!
+      end
+      expect(user.reload.locked_at).to eq(locked_at)
+      expect(user.failed_attempts).to eq(User::MAX_FAILED_ATTEMPTS)
+    end
+
+    it "starts a fresh window after the lock expires instead of re-locking immediately" do
+      user = create(:user, :locked)
+      travel_to(User::LOCK_DURATION.from_now + 1.second) do
+        user.register_failed_attempt!
+        expect(user).not_to be_locked
+        expect(user.failed_attempts).to eq(1)
+        expect(user.locked_at).to be_nil
+      end
+    end
   end
 
   describe "Trackable" do
@@ -116,6 +142,25 @@ RSpec.describe User do
       user.discard!
       expect(described_class.kept).not_to include(user)
       expect(described_class.find(user.id)).to eq(user)
+    end
+
+    it "revokes all active refresh tokens on discard" do
+      user = create(:user)
+      RefreshToken.issue!(user: user)
+      RefreshToken.issue!(user: user)
+
+      expect { user.discard! }
+        .to change { RefreshToken.active.where(user: user).count }.from(2).to(0)
+    end
+  end
+
+  describe "refresh_tokens association" do
+    it "deletes the user's refresh tokens on destroy (no FK violation)" do
+      user = create(:user)
+      RefreshToken.issue!(user: user)
+
+      expect { user.destroy! }.to change(RefreshToken, :count).by(-1)
+      expect(described_class.exists?(user.id)).to be(false)
     end
   end
 

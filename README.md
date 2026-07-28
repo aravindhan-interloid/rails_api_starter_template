@@ -106,6 +106,46 @@ All responses use one envelope. Keys are **snake_case**. Success responses have 
 | `rate_limited` | `account_locked` | `invalid_credentials` | `token_reuse_detected` |
 | `malformed_json` | `parameter_missing` | `authorization_missing` | `invalid_token` |
 | `invalid_refresh_token` | `email_unconfirmed` | `no_file` | `internal_server_error` |
+| `invalid_query_parameter` | | | |
+
+## Filtering, sorting & search
+
+List endpoints accept an allowlisted query layer. Four query-string forms:
+
+```
+?sort=-created_at,email                       # "-" = DESC, bare = ASC, comma = multiple (in order)
+?filter[email]=a@b.com                        # exact match
+?filter[first_name]=ravi                      # partial match (case-insensitive)
+?filter[created_at_from]=2026-01-01&filter[created_at_to]=2026-02-01   # inclusive date range
+?q=ravi                                        # search across declared fields
+```
+
+Every filterable/sortable/searchable field **must be declared** in the endpoint's query
+object (`app/queries/`). Anything not on the allowlist returns **400
+`invalid_query_parameter`** — unknown fields are rejected, never silently ignored (so a
+client typo surfaces immediately) and never interpolated into SQL. Adding a new filter is a
+one-line change in the query object:
+
+```ruby
+class UserQuery < ApplicationQuery
+  filterable(email: :exact, first_name: :partial, created_at: :date_range)
+  sortable   :created_at, :email, :first_name
+  searchable :email, :first_name, :last_name
+end
+```
+
+**Making search index-backed at scale.** `?q=` and `:partial` filters compile to `ILIKE
+'%term%'`, which a btree index can't serve. A dormant migration ships ready to fix this with
+`pg_trgm` GIN indexes — it is **disabled by default** (trigram indexes slow writes and only
+pay off on a large table). When the `users` table grows large, enable it:
+
+```bash
+ENABLE_TRIGRAM_SEARCH_INDEX=true bin/rails db:migrate
+```
+
+This is a no-op until the flag is set (see
+`db/migrate/*_add_trigram_search_indexes_to_users.rb`). For larger needs, move search to a
+dedicated engine.
 
 ## Authentication
 
@@ -127,6 +167,13 @@ Send the access token as: `Authorization: Bearer <access_token>`
 | `POST /api/v1/account/reset_password` | Reset with a token (revokes all sessions) |
 | `POST /api/v1/account/confirm_email` | Confirm an email with a token |
 | `POST /api/v1/account/resend_confirmation` | Resend the confirmation email |
+
+**Password policy** is length-based (min **12**, configurable via `MIN_PASSWORD_LENGTH`),
+following NIST SP 800-63B, which recommends length over composition rules (mixed
+case/symbols push users toward predictable patterns). **Breach-checking** — rejecting
+passwords found in known data-breach corpora — is **not** built in; it is an app-level
+policy decision. To add it, integrate a maintained HaveIBeenPwned k-anonymity client at the
+point of password change, and **fail open** (an HIBP outage must never block signups).
 
 ## Authorization (RBAC)
 
@@ -224,6 +271,7 @@ Probe endpoints: `/up` (liveness), `/health/ready` (readiness), `/health` (diagn
 | Credentials for secrets, ENV for infra | Credentials are committed (encrypted), so machine/deploy-specific values belong in ENV. |
 | No CSRF | `ActionController::API` has none, and CSRF is a cookie-session attack — irrelevant to a stateless token API. |
 | Observability / S3 / SMTP inert by default | The app runs with zero external dependencies until you configure them. |
+| Single-tenant by design | Tenancy shape is product-specific and expensive to reverse. See **[docs/MULTI_TENANCY.md](docs/MULTI_TENANCY.md)** for how to add organizations without redesigning the template. |
 
 ## Gotchas
 
@@ -237,8 +285,23 @@ Probe endpoints: `/up` (liveness), `/health/ready` (readiness), `/health` (diagn
   users get no role.
 - **Bullet raises on N+1** in development and test. A raised Bullet error is a real bug —
   fix the eager-loading, don't disable Bullet.
-- **Rate limiting is backed by `Rails.cache`** and no-ops under `:null_store` (test), so
-  its spec is `pending`; it's verified working against Solid Cache.
+- **Account lockout is a self-service DoS vector.** Five failed attempts lock an account
+  for 15 minutes, so anyone who knows an email address can lock it. This is the standard
+  tradeoff for brute-force protection. Mitigations already in place: the lock does not
+  extend while active (a locked account unlocks after `LOCK_DURATION` regardless of further
+  attempts), and auth endpoints are throttled per-IP at 10/min. A password reset also
+  clears the lock. If lockout abuse becomes a real problem, move brute-force control to
+  the edge (IP reputation / CAPTCHA) rather than lengthening the lock.
+- **Access tokens cannot be revoked within their 15-minute TTL by default.** Logout and
+  password reset revoke refresh tokens immediately, but an already-issued access JWT stays
+  valid until it expires — this is the inherent tradeoff of stateless JWT. For immediate
+  revocation, set `JWT_DENYLIST_ENABLED=true`, which checks a `Rails.cache` denylist on
+  every authenticated request (one extra cache read per request).
+- **The proxy must cap request body size** — Rails does not limit it (see
+  [DEPLOYMENT.md](DEPLOYMENT.md)). Without a cap, a large upload can exhaust memory.
+- **Rate limiting is backed by `Rails.cache`** — its store is resolved at class-load time,
+  so the test environment uses `:memory_store` (cleared between examples) rather than
+  `:null_store`; production uses Solid Cache.
 - **`rubocop -A` has deleted rswag spec bodies** before (`RSpec/EmptyExampleGroup` doesn't
   recognize `run_test!`). Exclusions are in `.rubocop.yml` — check the request specs after
   running `-A`.

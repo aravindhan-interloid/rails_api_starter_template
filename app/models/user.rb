@@ -5,15 +5,27 @@ class User < ApplicationRecord
   MAX_FAILED_ATTEMPTS = 5
   LOCK_DURATION = 15.minutes
 
+  # NIST SP 800-63B favours length over composition rules (mixed case/symbols push users
+  # toward predictable patterns), so the policy is length-only and configurable. Default 12.
+  MIN_PASSWORD_LENGTH = ENV.fetch("MIN_PASSWORD_LENGTH", 12).to_i
+
   has_many :user_roles, dependent: :destroy
   has_many :roles, through: :user_roles
   has_many :permissions, -> { distinct }, through: :roles
+  # delete_all: the FK has no ON DELETE CASCADE, so a hard destroy must clear these
+  # rows itself (opaque tokens carry no callbacks worth firing).
+  has_many :refresh_tokens, dependent: :delete_all
+
+  # Associations UserSerializer touches — use wherever a User is fetched for serialization.
+  # (avatar_attachment: :blob rather than .with_attached_avatar, which would also pull
+  # variant_records the serializer never reads and trip Bullet's unused-eager-load check.)
+  scope :for_serialization, -> { includes(:roles, avatar_attachment: :blob) }
 
   has_one_attached :avatar
 
   validates :email, presence: true, uniqueness: { case_sensitive: false },
                     format: { with: URI::MailTo::EMAIL_REGEXP }
-  validates :password, length: { minimum: 8 }, if: -> { password.present? }
+  validates :password, length: { minimum: MIN_PASSWORD_LENGTH }, if: -> { password.present? }
 
   # Validated BEFORE commit (active_storage_validations) so a bad upload never leaves
   # an orphaned blob behind.
@@ -23,6 +35,12 @@ class User < ApplicationRecord
             size: { less_than: 5.megabytes, message: "must be smaller than 5MB" }
 
   normalizes :email, with: ->(email) { email.strip.downcase }
+
+  # Discarding a user must terminate their sessions — otherwise their refresh tokens
+  # remain usable even though authentication rejects them.
+  after_discard do
+    refresh_tokens.where(revoked_at: nil).update_all(revoked_at: Time.current)
+  end
 
   # Password reset: token dies as soon as the password changes.
   generates_token_for :password_reset, expires_in: 30.minutes do
@@ -54,6 +72,14 @@ class User < ApplicationRecord
   def locked? = locked_at.present? && locked_at > LOCK_DURATION.ago
 
   def register_failed_attempt!
+    # A previously expired lock starts a FRESH window — otherwise one failure after
+    # expiry immediately re-locks (counter was never reset).
+    reset_failed_attempts! if locked_at.present? && !locked?
+
+    # Never extend an ACTIVE lock — otherwise an attacker can keep an account locked
+    # indefinitely by retrying every LOCK_DURATION.
+    return if locked?
+
     increment!(:failed_attempts)
     update!(locked_at: Time.current) if failed_attempts >= MAX_FAILED_ATTEMPTS
   end

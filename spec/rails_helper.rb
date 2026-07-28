@@ -21,6 +21,11 @@ RSpec.configure do |config|
   config.include FactoryBot::Syntax::Methods
   config.include ActiveJob::TestHelper
   config.include ActiveSupport::Testing::TimeHelpers
+
+  # Rate-limit counters live in Rails.cache (now a real memory_store in test) and are
+  # keyed by request.remote_ip — identical (127.0.0.1) across every request spec. Without
+  # a reset, counters leak between examples and unrelated specs start getting spurious 429s.
+  config.before { Rails.cache.clear }
 end
 
 Shoulda::Matchers.configure do |config|

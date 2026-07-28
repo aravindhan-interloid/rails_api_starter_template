@@ -72,6 +72,9 @@ components:
                 nullable: true
               message:
                 type: string
+        correlation_id:
+          type: string
+          nullable: true
         timestamp:
           type: string
           format: date-time
@@ -485,6 +488,45 @@ paths:
         schema:
           type: integer
         required: false
+      - name: sort
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Sort by allowlisted field(s). Prefix "-" for DESC, comma-separated.
+          e.g. "-created_at,email"
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Case-insensitive search across email, first_name, last_name.
+      - name: filter
+        in: query
+        required: false
+        style: deepObject
+        explode: true
+        schema:
+          type: object
+          properties:
+            email:
+              type: string
+            first_name:
+              type: string
+            last_name:
+              type: string
+            created_at_from:
+              type: string
+              format: date
+            created_at_to:
+              type: string
+              format: date
+            confirmed_at_from:
+              type: string
+              format: date
+            confirmed_at_to:
+              type: string
+              format: date
       responses:
         '200':
           description: users listed
@@ -492,6 +534,12 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/SuccessResponse"
+        '400':
+          description: unknown sort or filter field
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
         '401':
           description: unauthenticated
           content:
