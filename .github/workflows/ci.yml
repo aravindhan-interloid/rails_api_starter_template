@@ -94,7 +94,7 @@ jobs:
       # Build only (no registry configured). Add a push step + registry login when a
       # deploy target is chosen.
       - name: Build image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: false
